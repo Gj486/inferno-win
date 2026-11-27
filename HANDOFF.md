@@ -62,23 +62,33 @@ driver_beat@40), then two rings of 32768 frames x 4 ch x f32. Writer publishes t
 | Item | Status |
 |---|---|
 | Inferno builds on Windows (CI) | OK |
-| GUI app, tone test, VB-Matrix paths (no mixer) | OK, tested in OSM |
-| Device visible in Dante Controller, subscription | OK |
-| PTP follower (Sync + Follow_Up), clock "following" indicator | OK in logs (offsets verified) |
-| mDNS channel resolution (searchfire patch) | OK (`AdvertisedChannel` resolved) |
-| **RX audio from QL5** | started ("receiving data"); **10-minute stability test still to do** |
-| TX writer follows the live clock | implemented, untested with hardware |
-| TX to Dante | untested with hardware |
-| ASIO Stage A (tones) / Stage B | CI build fixed (export linkage); not yet installed/tested |
-| Unit tests | PTP parsers/filter only (`cargo test -p usrvclock`, run in CI) |
+| GUI app, tone test | OK |
+| Device visible in Dante Controller, subscriptions | OK |
+| PTP follower (Sync + Follow_Up), clock indicator | OK |
+| mDNS channel resolution (searchfire patch) | OK |
+| RX from QL5 -> ASIO inputs -> OSM | OK (owner: measurement good, 10+ min). `[rx]` metric lines looked frozen in one log photo -> to verify |
+| TX: OSM generator -> ASIO outputs -> QL5 | OK; 16.5 min log: resyncs 0, timing error +-1.7 ms, rate -10..-71 ppm (smooth mode) |
+| ASIO driver Stage A (tones) | OK |
+| ASIO driver Stage B (v2: smooth RX drift, stopped-bridge silence fix) | OK in OSM |
+| Smaart (64-bit) with the driver | **not tested yet** |
+| 30-60 min soak test, ASIO buffer 128/256/512 | not done |
+| Unit tests | PTP parsers/filter only (`cargo test -p usrvclock`) |
+
+Known-good configuration: bridge v0.5 defaults (`perf_boost=true`, `tx_drift_mode="smooth"`, `rx_drift_mode="smooth"`, `tx_latency_ms=40`),
+ASIO driver v2 (shm layout 2), fixed laptop IP, `firewall.bat` run once, QL5 at 48 kHz. Tag this commit `good-1`.
 
 ## 6. Next steps (in order; do not skip ahead)
-1. RX: cancel stale subscriptions in Dante Controller (old device `...2c5fa8`), subscribe 1 channel, run 10 min, watch underruns/overruns.
-2. Give the laptop Ethernet a fixed IP; run `firewall.bat` as Administrator once.
-3. TX test: tone from OSM -> QL5 channel (start with `tx_devices` via VB-Matrix, then ASIO).
-4. ASIO Stage A in OSM (4 tones), then Stage B with the bridge, then Smaart.
-5. Known small items: `unknown opcode 0x3010` (ignored), mutex in the RX audio callback (see CLEAN_CODE_REVIEW), no freq_scale estimate in the clock.
-6. Clean-code refactor only after steps 1-4 pass.
+1. Check the RX metrics (`[rx]` / "input queue" line) while OSM is receiving: lead should fluctuate around 0, rate a few ppm.
+2. 30-60 min soak with generator on; press *Reset counters* after 1 min and read the TX timing peak at the end (expect < 3 ms).
+3. Smaart test (64-bit ASIO "Dante Bridge ASIO", 48 kHz): two-channel measurement, compare with OSM.
+4. Optional latency work: lower `tx_latency_ms` 40 -> 25 -> 15 with a smaller ASIO buffer; one change per run; watch `tx lag` in the log.
+5. Phase 2 (one batch each, separate shm layout versions): dynamic channel count (8/16), routing matrix in the GUI, latency indicator.
+6. Housekeeping: mutex in the RX audio callback, event-based wakeup instead of the 2 ms poll, `unknown opcode 0x3010`, clean-code refactor (docs/CLEAN_CODE_REVIEW.md).
+
+## 6b. Versioning (do this before every risky change)
+Tag the working state: GitHub repo -> **Releases** -> **Create a new release** -> *Choose a tag* -> type `good-2` -> *Create new tag* ->
+Target `main` -> title -> **Publish release**. To go back: open the release, *Source code (zip)*, or restore those files.
+Naming: `good-N` = tested on hardware. Never tag untested code as `good-*`.
 
 ## 7. Rules for contributors (humans and AIs)
 - **Mixer safety**: speakers/PA muted, scene backed up, direct cable, QL5 not clock-follower of our app, start RX-only with ONE channel.
