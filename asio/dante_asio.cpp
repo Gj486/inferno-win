@@ -94,6 +94,7 @@ static const int kInputs = 4;
 static const int kOutputs = 4;
 static const double kRate = 48000.0;
 static const long kMinBuf = 64, kMaxBuf = 2048, kPrefBuf = 512;
+static const uint64_t kStaleFrames = 2400;  // 50 ms without new Dante audio = treat the bridge as stopped
 
 static HMODULE g_module = nullptr;
 static std::atomic<long> g_objects{0};
@@ -107,6 +108,8 @@ constexpr size_t HEADER = 128;
 constexpr size_t RING_BYTES = FRAMES * CH * 4;
 constexpr size_t TOTAL = HEADER + 2 * RING_BYTES;
 constexpr size_t OFF_IN_W = 16, OFF_OUT_W = 24, OFF_BRIDGE_BEAT = 32, OFF_DRIVER_BEAT = 40;
+constexpr size_t OFF_BUFFER = 96;  // u32: ASIO buffer size in frames (for the bridge's latency estimate)
+constexpr size_t OFF_IN_BLOCKS = 80, OFF_IN_SILENT = 88;  // diagnostics: blocks delivered / silenced
 constexpr size_t OFF_FLAGS = 4, OFF_DRIVER_VER = 8, OFF_IN_UNDERRUNS = 56, OFF_IN_LEAD = 64, OFF_IN_PPM = 72;
 constexpr uint32_t DRIVER_VERSION = 2;   // must match shm.rs DRIVER_VERSION
 constexpr uint32_t FLAG_RX_SMOOTH = 1;   // header flag set by the bridge
@@ -174,6 +177,11 @@ public:
         a64(OFF_IN_PPM)->store((uint64_t)ppm, std::memory_order_relaxed);
     }
     uint64_t bridge_beat() const { return a64(OFF_BRIDGE_BEAT)->load(std::memory_order_relaxed); }
+    void set_buffer_size(uint32_t frames) { a32(OFF_BUFFER)->store(frames, std::memory_order_relaxed); }
+    void set_in_counts(uint64_t blocks, uint64_t silent) {
+        a64(OFF_IN_BLOCKS)->store(blocks, std::memory_order_relaxed);
+        a64(OFF_IN_SILENT)->store(silent, std::memory_order_relaxed);
+    }
     void bump_driver_beat() { a64(OFF_DRIVER_BEAT)->fetch_add(1, std::memory_order_relaxed); }
 
     // data: interleaved frames (CH floats per frame)
@@ -395,13 +403,20 @@ private:
         if (map_.ok()) {
             // If the bridge is not writing (stopped, crashed, not started) the write position does not
             // move. Never replay the old tail of the ring in that case: output silence.
+            // Dante audio arrives in packets (a few ms apart), so with a small ASIO buffer the position
+            // legitimately stays put between two blocks: only a stall of >= kStaleFrames counts as "stopped".
             const uint64_t wp = map_.write_pos(shm::In);
             if (wp == in_last_wp_) {
-                std::fill(out, out + n * shm::CH, 0.f);
-                in_started_ = false;
-                return;
+                in_stale_frames_ += n;
+                if (in_stale_frames_ >= kStaleFrames) {
+                    std::fill(out, out + n * shm::CH, 0.f);
+                    in_started_ = false;
+                    return;
+                }
+            } else {
+                in_stale_frames_ = 0;
+                in_last_wp_ = wp;
             }
-            in_last_wp_ = wp;
         }
         if (map_.ok() && (map_.flags() & shm::FLAG_RX_SMOOTH) != 0) {
             readInputSmooth(n, out);
@@ -498,6 +513,16 @@ private:
         const double period_ticks = (double)freq.QuadPart * (double)buffer_size_ / kRate;
         std::vector<float> inblk((size_t)buffer_size_ * shm::CH, 0.f), outblk((size_t)buffer_size_ * shm::CH, 0.f);
         uint64_t out_wp = map_.ok() ? map_.write_pos(shm::Out) : 0;
+        if (map_.ok()) map_.set_buffer_size((uint32_t)buffer_size_);
+        // Optional wake-up event created by the bridge (tx_wake_mode = "event"): signalled after every
+        // block so the bridge reads the new audio at once instead of polling. Harmless if it does not exist.
+        struct EventHandle {
+            HANDLE h = nullptr;
+            ~EventHandle() {
+                if (h) CloseHandle(h);
+            }
+        } out_ev;
+        out_ev.h = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\DanteBridgeOutReady");
         in_started_ = false;
         in_last_wp_ = map_.ok() ? map_.write_pos(shm::In) : 0;
         // The bridge is considered NOT running until its heartbeat is seen moving. Without this the
@@ -529,12 +554,19 @@ private:
             }
             const bool bridge_alive =
                 map_.ok() && (now_tp - last_bridge_change_) < std::chrono::milliseconds(500);
+            const uint64_t rd_before = in_rd_;
+            bool silent_block = false;
             if (bridge_alive) {
                 readInput((size_t)buffer_size_, inblk.data());
+                silent_block = (in_rd_ == rd_before);  // nothing was consumed: underrun / stale -> silence
             } else {
                 std::fill(inblk.begin(), inblk.end(), 0.f);  // bridge stopped: silence
                 in_started_ = false;
+                silent_block = true;
             }
+            in_blocks_++;
+            if (silent_block) in_silent_++;
+            if (map_.ok()) map_.set_in_counts(in_blocks_, in_silent_);
             for (size_t k = 0; k < buffers_.size(); k++) {
                 if (!buffers_[k].isInput) continue;
                 int ch = (int)buffers_[k].channelNum;
@@ -568,6 +600,8 @@ private:
                 out_wp += (uint64_t)buffer_size_;
                 map_.set_write_pos(shm::Out, out_wp);
                 map_.bump_driver_beat();
+                if (!out_ev.h && (n % 64) == 0) out_ev.h = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\DanteBridgeOutReady");
+                if (out_ev.h) SetEvent(out_ev.h);
             }
             idx ^= 1;
             n++;
@@ -586,6 +620,9 @@ private:
     std::atomic<uint64_t> stamp_ns_{0};
     shm::Mapping map_;
     uint64_t in_rd_ = 0;
+    uint64_t in_stale_frames_ = 0;  // frames played since the write position last moved
+    uint64_t in_blocks_ = 0;   // diagnostics
+    uint64_t in_silent_ = 0;
     uint64_t in_last_wp_ = 0;  // write position seen on the previous block (detects a stopped bridge)
     uint64_t last_bridge_beat_ = 0;
     std::chrono::steady_clock::time_point last_bridge_change_{};
