@@ -27,6 +27,9 @@ const OFF_DRIVER_VER: usize = 8; // u32, written by the driver
 const OFF_IN_UNDERRUNS: usize = 56; // u64, written by the driver
 const OFF_IN_LEAD: usize = 64; // i64 (frames), written by the driver
 const OFF_IN_PPM: usize = 72; // i64, written by the driver
+const OFF_BUFFER: usize = 96; // u32, ASIO buffer size in frames, written by the driver
+const OFF_IN_BLOCKS: usize = 80; // u64, ASIO blocks processed by the driver
+const OFF_IN_SILENT: usize = 88; // u64, of which silenced (underrun / bridge stale)
 const OFF_IN_W: usize = 16;
 const OFF_OUT_W: usize = 24;
 const OFF_BRIDGE_BEAT: usize = 32;
@@ -143,6 +146,8 @@ impl Shm {
         self.a64(OFF_IN_UNDERRUNS).store(0, Ordering::Relaxed);
         self.a64(OFF_IN_LEAD).store(0, Ordering::Relaxed);
         self.a64(OFF_IN_PPM).store(0, Ordering::Relaxed);
+        self.a64(OFF_IN_BLOCKS).store(0, Ordering::Relaxed);
+        self.a64(OFF_IN_SILENT).store(0, Ordering::Relaxed);
     }
 
     /// Version reported by the driver (0 = old driver that does not report one).
@@ -157,6 +162,19 @@ impl Shm {
             self.a64(OFF_IN_LEAD).load(Ordering::Relaxed) as i64,
             self.a64(OFF_IN_PPM).load(Ordering::Relaxed) as i64,
         )
+    }
+
+    /// (blocks processed, blocks silenced) as counted by the driver.
+    pub fn rx_counts(&self) -> (u64, u64) {
+        (
+            self.a64(OFF_IN_BLOCKS).load(Ordering::Relaxed),
+            self.a64(OFF_IN_SILENT).load(Ordering::Relaxed),
+        )
+    }
+
+    /// ASIO buffer size (frames) the driver is currently using; 0 = unknown / no stream yet.
+    pub fn buffer_frames(&self) -> u32 {
+        self.a32(OFF_BUFFER).load(Ordering::Relaxed)
     }
 
     pub fn reset(&self) {
