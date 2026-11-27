@@ -40,3 +40,7 @@ tx_drift_mode = "smooth"
 
 # Dante -> ASIO inputs drift compensation (done inside the ASIO driver): "smooth" or "legacy".
 rx_drift_mode = "smooth"
+
+# "poll": the ASIO reader thread wakes every 2 ms (default). "event": the ASIO driver wakes it right
+# after each block (lower timing jitter). Change it alone when testing.
+tx_wake_mode = "poll"
