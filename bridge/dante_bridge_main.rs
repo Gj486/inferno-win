@@ -76,6 +76,8 @@ struct Config {
     tx_drift_mode: String,
     /// "smooth" or "legacy" - Dante -> ASIO inputs direction (applied by the ASIO driver)
     rx_drift_mode: String,
+    /// "poll" (default: the ASIO reader thread wakes every 2 ms) or "event" (woken by the driver after each block)
+    tx_wake_mode: String,
 }
 
 impl Default for Config {
@@ -94,6 +96,7 @@ impl Default for Config {
             perf_boost: true,
             tx_drift_mode: "smooth".into(),
             rx_drift_mode: "smooth".into(),
+            tx_wake_mode: "poll".into(),
         }
     }
 }
@@ -140,6 +143,9 @@ struct Stats {
     asio_in_underruns: AtomicU64,
     asio_in_ppm: AtomicI64,
     asio_driver_ver: AtomicU64,
+    asio_in_blocks: AtomicU64,
+    asio_buf_frames: AtomicU64,
+    asio_in_silent: AtomicU64,
 }
 
 impl Stats {
@@ -160,6 +166,9 @@ impl Stats {
             asio_in_underruns: AtomicU64::new(0),
             asio_in_ppm: AtomicI64::new(0),
             asio_driver_ver: AtomicU64::new(0),
+            asio_in_blocks: AtomicU64::new(0),
+            asio_buf_frames: AtomicU64::new(0),
+            asio_in_silent: AtomicU64::new(0),
             rx_dev: (0..rx_devs)
                 .map(|_| DevStat {
                     buf_frames: AtomicU64::new(0),
@@ -566,7 +575,7 @@ impl TxWriter {
     }
 }
 
-fn asio_reader(mut writer: TxWriter, shm: Arc<shm::Shm>, shared: Arc<Shared>, st: Arc<Stats>) {
+fn asio_reader(mut writer: TxWriter, shm: Arc<shm::Shm>, shared: Arc<Shared>, st: Arc<Stats>, wake: Option<winev::Event>) {
     let ch = shm::CH;
     let mut rd = shm.write_pos(shm::Dir::Out);
     let mut buf: Vec<f32> = Vec::new();
@@ -577,17 +586,22 @@ fn asio_reader(mut writer: TxWriter, shm: Arc<shm::Shm>, shared: Arc<Shared>, st
     let mut last_report = Instant::now();
     let mut last_fixes = 0u64;
     while !shared.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(2));
+        match &wake {
+            Some(ev) => ev.wait(2), // returns at once when the driver has written a block (or after 2 ms)
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
         shm.bump_bridge_beat();
         if last_report.elapsed() >= Duration::from_secs(10) {
             last_report = Instant::now();
             let fixes = st.tx_corrections.load(Ordering::Relaxed);
             log::info!(
-                "[rx] driver_v{} queue_lead={:+.1} ms underruns={} rate={:+} ppm",
+                "[rx] driver_v{} queue_lead={:+.1} ms underruns={} rate={:+} ppm blocks={} silent={}",
                 st.asio_driver_ver.load(Ordering::Relaxed),
                 st.asio_in_lead.load(Ordering::Relaxed) as f64 * 1000.0 / RATE as f64,
                 st.asio_in_underruns.load(Ordering::Relaxed),
-                st.asio_in_ppm.load(Ordering::Relaxed)
+                st.asio_in_ppm.load(Ordering::Relaxed),
+                st.asio_in_blocks.load(Ordering::Relaxed),
+                st.asio_in_silent.load(Ordering::Relaxed)
             );
             log::info!(
                 "[tx] frames={} drift_fixes(+{} in 10 s) resyncs={} timing_error_last={:+.1} ms peak={:.1} ms rate={:+} ppm",
@@ -612,6 +626,10 @@ fn asio_reader(mut writer: TxWriter, shm: Arc<shm::Shm>, shared: Arc<Shared>, st
         st.asio_in_lead.store(in_lead, Ordering::Relaxed);
         st.asio_in_ppm.store(in_ppm, Ordering::Relaxed);
         st.asio_driver_ver.store(shm.driver_version() as u64, Ordering::Relaxed);
+        let (in_blocks, in_silent) = shm.rx_counts();
+        st.asio_in_blocks.store(in_blocks, Ordering::Relaxed);
+        st.asio_buf_frames.store(shm.buffer_frames() as u64, Ordering::Relaxed);
+        st.asio_in_silent.store(in_silent, Ordering::Relaxed);
 
         let wp = shm.write_pos(shm::Dir::Out);
         let mut avail = wp.wrapping_sub(rd) as i64;
@@ -666,13 +684,15 @@ async fn run_engine(cfg: Config, shared: Arc<Shared>, tone: bool) -> Result<(), 
     let configured_per = per;
 
     let mut rx_devs = Vec::new();
-    for needle in &cfg.rx_devices {
+    // ASIO mode uses only the Dante Bridge ASIO driver: Windows audio devices are neither looked up nor opened
+    // (the tone test is the exception, it plays on the configured output devices).
+    for needle in cfg.rx_devices.iter().filter(|_| !cfg.use_asio || tone) {
         let d = find_device(&host, needle, false)
             .ok_or(format!("Output device '{needle}' not found"))?;
         rx_devs.push(d);
     }
     let mut tx_devs = Vec::new();
-    for needle in &cfg.tx_devices {
+    for needle in cfg.tx_devices.iter().filter(|_| !cfg.use_asio) {
         let d = find_device(&host, needle, true)
             .ok_or(format!("Input device '{needle}' not found"))?;
         tx_devs.push(d);
@@ -962,7 +982,13 @@ async fn run_engine(cfg: Config, shared: Arc<Shared>, tone: bool) -> Result<(), 
         if let (Some(writer), Some(shm_t)) = (asio_writer, asio_shm.clone()) {
             let sh = shared.clone();
             let st = stats.clone();
-            asio_thread = Some(std::thread::spawn(move || asio_reader(writer, shm_t, sh, st)));
+            let wake = if cfg.tx_wake_mode.trim().eq_ignore_ascii_case("event") {
+                winev::Event::create("Local\\DanteBridgeOutReady")
+            } else {
+                None
+            };
+            log::info!("[mode] tx_wake_mode={} (event created: {})", cfg.tx_wake_mode, wake.is_some());
+            asio_thread = Some(std::thread::spawn(move || asio_reader(writer, shm_t, sh, st, wake)));
         }
     }
 
@@ -1046,6 +1072,7 @@ enum Action {
     Save,
     Refresh,
     ResetCounters,
+    Diagnostics,
 }
 
 struct App {
@@ -1125,6 +1152,60 @@ fn device_picker(
     }
 }
 
+/// Everything useful to send when something does not work: version, settings, counters, log tail.
+fn diagnostics_text(cfg: &Config, stats: &Option<Arc<Stats>>, status: &str) -> String {
+    use std::fmt::Write as _;
+    let mut t = String::new();
+    let _ = writeln!(t, "DanteBridge {} diagnostics", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(t, "status: {status}");
+    match stats {
+        Some(s) => {
+            let age = s.ptp_age_ms.load(Ordering::Relaxed);
+            let _ = writeln!(t, "ptp: last clock update {} ms ago", if age == u64::MAX { -1 } else { age as i64 });
+            let _ = writeln!(
+                t,
+                "rx frames {}  | tx frames {}  fixes {}  resyncs {}  timing error {:+.1} ms (peak {:.1} ms)  rate {:+} ppm",
+                s.rx_frames.load(Ordering::Relaxed),
+                s.tx_frames.load(Ordering::Relaxed),
+                s.tx_corrections.load(Ordering::Relaxed),
+                s.tx_resyncs.load(Ordering::Relaxed),
+                s.tx_err_last.load(Ordering::Relaxed) as f64 * 1000.0 / RATE as f64,
+                s.tx_err_peak.load(Ordering::Relaxed) as f64 * 1000.0 / RATE as f64,
+                s.tx_rate_ppm.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                t,
+                "asio: host {}  driver v{}  buffer {} samples  input queue {:+.1} ms  underruns {}  rate {:+} ppm  blocks {} (silent {})",
+                s.asio_host.load(Ordering::Relaxed),
+                s.asio_driver_ver.load(Ordering::Relaxed),
+                s.asio_buf_frames.load(Ordering::Relaxed),
+                s.asio_in_lead.load(Ordering::Relaxed) as f64 * 1000.0 / RATE as f64,
+                s.asio_in_underruns.load(Ordering::Relaxed),
+                s.asio_in_ppm.load(Ordering::Relaxed),
+                s.asio_in_blocks.load(Ordering::Relaxed),
+                s.asio_in_silent.load(Ordering::Relaxed)
+            );
+        }
+        None => {
+            let _ = writeln!(t, "(engine not running)");
+        }
+    }
+    let _ = writeln!(t, "\n--- settings ---");
+    t.push_str(&toml::to_string_pretty(cfg).unwrap_or_default());
+    let _ = writeln!(t, "\n--- last log lines (unknown-opcode noise removed) ---");
+    if let Ok(log) = std::fs::read_to_string(exe_dir().join("dante_bridge.log")) {
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| !l.contains("unknown opcode") && !l.contains("whole packet"))
+            .collect();
+        let start = lines.len().saturating_sub(80);
+        for l in &lines[start..] {
+            let _ = writeln!(t, "{l}");
+        }
+    }
+    t
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -1181,6 +1262,9 @@ impl eframe::App for App {
                     if ui.button("Reset counters").clicked() {
                         action = Some(Action::ResetCounters);
                     }
+                    if ui.button("Copy diagnostics").clicked() {
+                        action = Some(Action::Diagnostics);
+                    }
                 });
                 let status_color = if status.starts_with("ERROR") {
                     egui::Color32::from_rgb(220, 60, 60)
@@ -1230,13 +1314,28 @@ impl eframe::App for App {
                             );
                             cols[0].label(
                                 egui::RichText::new(format!(
-                                    "input queue {:+.1} ms vs target   underruns {}   rate {:+} ppm",
+                                    "input queue {:+.1} ms vs target   underruns {}   rate {:+} ppm   blocks {} (silent {})",
                                     s.asio_in_lead.load(Ordering::Relaxed) as f64 * 1000.0 / RATE as f64,
                                     s.asio_in_underruns.load(Ordering::Relaxed),
-                                    s.asio_in_ppm.load(Ordering::Relaxed)
+                                    s.asio_in_ppm.load(Ordering::Relaxed),
+                                    s.asio_in_blocks.load(Ordering::Relaxed),
+                                    s.asio_in_silent.load(Ordering::Relaxed)
                                 ))
                                 .small(),
                             );
+                            let buf = s.asio_buf_frames.load(Ordering::Relaxed);
+                            if buf > 0 {
+                                let buf_ms = buf as f64 * 1000.0 / RATE as f64;
+                                let queue_ms = (2 * buf).max(960) as f64 * 1000.0 / RATE as f64;
+                                cols[0].label(
+                                    egui::RichText::new(format!(
+                                        "ASIO buffer {buf} samples ({buf_ms:.1} ms)   estimated delay (excl. network and console): input ~{:.0} ms, output ~{:.0} ms",
+                                        buf_ms + queue_ms,
+                                        buf_ms + self.cfg.tx_latency_ms as f64
+                                    ))
+                                    .small(),
+                                );
+                            }
                             let drv_ver = s.asio_driver_ver.load(Ordering::Relaxed);
                             if host_on && drv_ver != shm::DRIVER_VERSION as u64 {
                                 cols[0].label(
@@ -1351,7 +1450,7 @@ impl eframe::App for App {
                 ui.add_enabled_ui(!running, |ui| {
                     ui.checkbox(
                         &mut self.cfg.use_asio,
-                        "ASIO mode: use the \"Dante Bridge ASIO\" driver (4 in / 4 out) instead of VB-Matrix",
+                        "ASIO mode: use the \"Dante Bridge ASIO\" driver (4 in / 4 out)",
                     );
                     egui::CollapsingHeader::new("Settings")
                         .default_open(!running)
@@ -1400,15 +1499,57 @@ impl eframe::App for App {
                                 );
                             });
                             ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new("Dante -> Windows (Windows output devices)").strong(),
+                            ui.label(egui::RichText::new("Performance / drift (change ONE at a time when testing)").strong());
+                            ui.checkbox(
+                                &mut self.cfg.perf_boost,
+                                "1 ms timer + high priority (applies after restarting the app)",
                             );
-                            device_picker(ui, "rx", &mut self.cfg.rx_devices, &self.out_names, "+ Add output device");
+                            ui.horizontal(|ui| {
+                                ui.label("Windows -> Dante drift:");
+                                egui::ComboBox::from_id_source("tx_drift_mode")
+                                    .selected_text(self.cfg.tx_drift_mode.clone())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.cfg.tx_drift_mode, "smooth".to_string(), "smooth");
+                                        ui.selectable_value(&mut self.cfg.tx_drift_mode, "legacy".to_string(), "legacy");
+                                    });
+                                ui.label("Dante -> ASIO drift:");
+                                egui::ComboBox::from_id_source("rx_drift_mode")
+                                    .selected_text(self.cfg.rx_drift_mode.clone())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.cfg.rx_drift_mode, "smooth".to_string(), "smooth");
+                                        ui.selectable_value(&mut self.cfg.rx_drift_mode, "legacy".to_string(), "legacy");
+                                    });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("ASIO reader wake-up:");
+                                egui::ComboBox::from_id_source("tx_wake_mode")
+                                    .selected_text(self.cfg.tx_wake_mode.clone())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.cfg.tx_wake_mode, "poll".to_string(), "poll");
+                                        ui.selectable_value(&mut self.cfg.tx_wake_mode, "event".to_string(), "event");
+                                    });
+                            });
                             ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new("Windows -> Dante (Windows input devices)").strong(),
-                            );
-                            device_picker(ui, "tx", &mut self.cfg.tx_devices, &self.in_names, "+ Add input device");
+                            if self.cfg.use_asio {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "ASIO mode: audio goes only through the Dante Bridge ASIO driver \
+                                         (Dante RX 1-4 -> ASIO inputs, ASIO outputs -> Dante TX 1-4). \
+                                         Windows audio devices (VB-Matrix, ...) are not used.",
+                                    )
+                                    .small(),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Dante -> Windows (Windows output devices)").strong(),
+                                );
+                                device_picker(ui, "rx", &mut self.cfg.rx_devices, &self.out_names, "+ Add output device");
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("Windows -> Dante (Windows input devices)").strong(),
+                                );
+                                device_picker(ui, "tx", &mut self.cfg.tx_devices, &self.in_names, "+ Add input device");
+                            }
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 if ui.button("Save settings").clicked() {
@@ -1452,6 +1593,14 @@ impl eframe::App for App {
                     s.reset_counters();
                 }
             }
+            Some(Action::Diagnostics) => {
+                let text = diagnostics_text(&self.cfg, &stats, &status);
+                ctx.output_mut(|o| o.copied_text = text.clone());
+                self.note = match std::fs::write(exe_dir().join("diagnostics.txt"), &text) {
+                    Ok(_) => "Diagnostics copied to the clipboard and saved as diagnostics.txt".to_string(),
+                    Err(e) => format!("Diagnostics copied to the clipboard (could not save the file: {e})"),
+                };
+            }
             None => {}
         }
     }
@@ -1459,6 +1608,48 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shared.stop.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// Named Windows event used to wake the ASIO reader thread as soon as the driver has written a block.
+mod winev {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(attributes: *const u8, manual_reset: i32, initial_state: i32, name: *const u16) -> isize;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    pub struct Event(isize);
+
+    // SAFETY: a Windows event handle can be used from any thread.
+    unsafe impl Send for Event {}
+
+    impl Event {
+        /// Creates (or opens) a named auto-reset event.
+        pub fn create(name: &str) -> Option<Event> {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 string for the duration of the call.
+            let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
+            if h == 0 { None } else { Some(Event(h)) }
+        }
+
+        /// Waits until the event is signalled or `ms` milliseconds have passed.
+        pub fn wait(&self, ms: u32) {
+            // SAFETY: the handle is valid until `drop`.
+            unsafe {
+                WaitForSingleObject(self.0, ms);
+            }
+        }
+    }
+
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: the handle was returned by CreateEventW and is closed exactly once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
     }
 }
 
